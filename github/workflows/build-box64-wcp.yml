@@ -1,0 +1,99 @@
+name: Build custom Box64 wcp
+
+# Put this file at: .github/workflows/build-box64-wcp.yml
+# Then: Actions tab -> "Build custom Box64 wcp" -> Run workflow
+
+on:
+  workflow_dispatch:
+    inputs:
+      box64_ref:
+        description: "Box64 git ref (tag, branch or commit)"
+        default: "main"
+      base_wcp_url:
+        description: "Existing Box64 .wcp to reuse (its profile.json and file layout are kept)"
+        default: "https://github.com/Xnick417x/winlator-nightly-wcp/releases/download/Stable-Box64/Box64-0.4.2.wcp"
+      cpu_profile:
+        description: "Box64 CPU profile cmake option"
+        type: choice
+        default: "SD888"
+        options:
+          - SD888
+          - SD845
+          - ARM64
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    # Older glibc than the runner, so the binary is more likely to run in Winlator's rootfs
+    container: ubuntu:22.04
+    steps:
+      - name: Install tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            git cmake build-essential python3 wget file zstd xz-utils jq binutils
+
+      - name: Fetch Box64
+        run: |
+          git clone https://github.com/ptitSeb/box64
+          cd box64
+          git checkout "${{ inputs.box64_ref }}"
+          git log -1 --oneline
+
+      - name: Build Box64
+        run: |
+          cd box64
+          mkdir build && cd build
+          cmake .. -D ARM_DYNAREC=ON -D ${{ inputs.cpu_profile }}=1 -D CMAKE_BUILD_TYPE=RelWithDebInfo
+          make -j"$(nproc)"
+          strip --strip-unneeded box64
+          ls -l box64
+
+      - name: Repack into wcp
+        run: |
+          set -e
+          wget -O base.wcp "${{ inputs.base_wcp_url }}"
+          mkdir x
+          tar -xf base.wcp -C x
+
+          echo "=== layout of the base package ==="
+          find x -type f | head -50
+          echo "=== profile.json ==="
+          cat x/profile.json || true
+
+          OLD=$(find x -type f -name box64 | head -n1)
+          test -n "$OLD" || { echo "box64 binary not found inside the base wcp"; exit 1; }
+          NEW=box64/build/box64
+
+          # Safety check: the new binary must not need a newer glibc than the original one
+          need() { objdump -T "$1" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n1; }
+          O=$(need "$OLD"); N=$(need "$NEW")
+          echo "original needs $O, new build needs $N"
+          if [ "$O" != "$N" ] && [ "$(printf '%s\n%s\n' "$O" "$N" | sort -V | tail -n1)" = "$N" ]; then
+            echo "New binary needs a newer glibc than the original. Aborting."
+            exit 1
+          fi
+
+          cp "$NEW" "$OLD"
+          chmod +x "$OLD"
+
+          if [ -f x/profile.json ]; then
+            jq '.versionName = ((.versionName // "box64") + "-${{ inputs.cpu_profile }}") | .description = "Custom Box64 build (${{ inputs.cpu_profile }})"' \
+              x/profile.json > p.json
+            mv p.json x/profile.json
+          fi
+
+          cd x
+          if file ../base.wcp | grep -qi zstd; then
+            tar --zstd -cf ../Box64-custom.wcp ./*
+          else
+            tar -cJf ../Box64-custom.wcp ./*
+          fi
+          cd ..
+          ls -l Box64-custom.wcp
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: Box64-custom-wcp
+          path: Box64-custom.wcp
