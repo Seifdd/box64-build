@@ -13,11 +13,11 @@ on:
         description: "Existing Box64 .wcp to reuse (its profile.json and file layout are kept)"
         default: "https://github.com/Xnick417x/winlator-nightly-wcp/releases/download/Stable-Box64/Box64-0.4.2.wcp"
       cpu_profile:
-        description: "Box64 CPU profile cmake option"
+        description: "Box64 CPU profile cmake option (SD865 = Kryo 585, same cores as SD870)"
         type: choice
-        default: "SD888"
+        default: "SD865"
         options:
-          - SD888
+          - SD865
           - SD845
           - ARM64
 
@@ -44,7 +44,8 @@ jobs:
         run: |
           cd box64
           mkdir build && cd build
-          cmake .. -D ARM_DYNAREC=ON -D ${{ inputs.cpu_profile }}=1 -D CMAKE_BUILD_TYPE=RelWithDebInfo
+          cmake .. -D ARM_DYNAREC=ON -D ${{ inputs.cpu_profile }}=1 \
+            -D WINLATOR_GLIBC=ON -D BAD_SIGNAL=ON -D CMAKE_BUILD_TYPE=RelWithDebInfo
           make -j"$(nproc)"
           strip --strip-unneeded box64
           ls -l box64
@@ -65,11 +66,20 @@ jobs:
           test -n "$OLD" || { echo "box64 binary not found inside the base wcp"; exit 1; }
           NEW=box64/build/box64
 
+          echo "=== original binary info ==="
+          file "$OLD"
+          readelf -l "$OLD" | grep -i interpreter || true
+          if readelf -l "$OLD" | grep -qi "/system/bin/linker"; then
+            echo "The base box64 is built for Android bionic, but this workflow builds a glibc binary."
+            echo "Aborting. Send this log to get a bionic version of the workflow."
+            exit 1
+          fi
+
           # Safety check: the new binary must not need a newer glibc than the original one
           need() { objdump -T "$1" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n1; }
           O=$(need "$OLD"); N=$(need "$NEW")
           echo "original needs $O, new build needs $N"
-          if [ "$O" != "$N" ] && [ "$(printf '%s\n%s\n' "$O" "$N" | sort -V | tail -n1)" = "$N" ]; then
+          if [ -n "$O" ] && [ "$O" != "$N" ] && [ "$(printf '%s\n%s\n' "$O" "$N" | sort -V | tail -n1)" = "$N" ]; then
             echo "New binary needs a newer glibc than the original. Aborting."
             exit 1
           fi
