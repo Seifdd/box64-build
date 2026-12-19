@@ -1,7 +1,7 @@
-name: Build custom Box64 wcp
+name: Build custom Box64 wcp (Android bionic)
 
 # Put this file at: .github/workflows/build-box64-wcp.yml
-# Then: Actions tab -> "Build custom Box64 wcp" -> Run workflow
+# Then: Actions tab -> "Build custom Box64 wcp (Android bionic)" -> Run workflow
 
 on:
   workflow_dispatch:
@@ -10,28 +10,27 @@ on:
         description: "Box64 git ref (tag, branch or commit)"
         default: "main"
       base_wcp_url:
-        description: "Existing Box64 .wcp to reuse (its profile.json and file layout are kept)"
+        description: "Existing bionic Box64 .wcp to reuse (its profile.json and layout are kept)"
         default: "https://github.com/Xnick417x/winlator-nightly-wcp/releases/download/Stable-Box64/Box64-0.4.2.wcp"
-      cpu_profile:
-        description: "Box64 CPU profile cmake option (SD865 = Kryo 585, same cores as SD870)"
-        type: choice
-        default: "SD865"
-        options:
-          - SD865
-          - SD845
-          - ARM64
+      tune:
+        description: "Compiler tuning flags (Kryo 585 / Cortex-A77, same family as SD865 and SD870)"
+        default: "-march=armv8.2-a+simd+crypto -mtune=cortex-a76"
 
 jobs:
   build:
-    runs-on: ubuntu-24.04-arm
-    # Older glibc than the runner, so the binary is more likely to run in Winlator's rootfs
-    container: ubuntu:22.04
+    runs-on: ubuntu-latest
     steps:
       - name: Install tools
         run: |
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            git cmake build-essential python3 wget file zstd xz-utils jq binutils
+          sudo apt-get update
+          sudo apt-get install -y zstd jq file xz-utils python3 cmake git wget
+
+      - name: Locate Android NDK
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          test -d "$NDK" || { echo "Android NDK not found on this runner"; exit 1; }
+          echo "NDK=$NDK" >> "$GITHUB_ENV"
+          echo "Using NDK: $NDK"
 
       - name: Fetch Box64
         run: |
@@ -40,19 +39,27 @@ jobs:
           git checkout "${{ inputs.box64_ref }}"
           git log -1 --oneline
 
-      - name: Build Box64
+      - name: Build Box64 for Android bionic
         run: |
           cd box64
           mkdir build && cd build
-          cmake .. -D ARM_DYNAREC=ON -D ${{ inputs.cpu_profile }}=1 \
-            -D WINLATOR_GLIBC=ON -D BAD_SIGNAL=ON -D CMAKE_BUILD_TYPE=RelWithDebInfo
+          cmake .. \
+            -D CMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -D ANDROID_ABI=arm64-v8a \
+            -D ANDROID_PLATFORM=android-26 \
+            -D ANDROID=ON -D ARM64=1 -D ARM_DYNAREC=ON \
+            -D CMAKE_C_FLAGS="${{ inputs.tune }}" \
+            -D CMAKE_BUILD_TYPE=RelWithDebInfo
           make -j"$(nproc)"
-          strip --strip-unneeded box64
+          "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded box64
           ls -l box64
 
       - name: Repack into wcp
         run: |
           set -e
+          RE="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          SHORT=$(git -C box64 rev-parse --short HEAD)
+
           wget -O base.wcp "${{ inputs.base_wcp_url }}"
           mkdir x
           tar -xf base.wcp -C x
@@ -66,21 +73,24 @@ jobs:
           test -n "$OLD" || { echo "box64 binary not found inside the base wcp"; exit 1; }
           NEW=box64/build/box64
 
-          echo "=== original binary info ==="
+          echo "=== original binary ==="
           file "$OLD"
-          readelf -l "$OLD" | grep -i interpreter || true
-          if readelf -l "$OLD" | grep -qi "/system/bin/linker"; then
-            echo "The base box64 is built for Android bionic, but this workflow builds a glibc binary."
-            echo "Aborting. Send this log to get a bionic version of the workflow."
-            exit 1
-          fi
+          "$RE" -l "$OLD" | grep -i interpreter || true
+          "$RE" -d "$OLD" | grep NEEDED || true
+          echo "=== new binary ==="
+          file "$NEW"
+          "$RE" -l "$NEW" | grep -i interpreter || true
+          "$RE" -d "$NEW" | grep NEEDED || true
 
-          # Safety check: the new binary must not need a newer glibc than the original one
-          need() { objdump -T "$1" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n1; }
-          O=$(need "$OLD"); N=$(need "$NEW")
-          echo "original needs $O, new build needs $N"
-          if [ -n "$O" ] && [ "$O" != "$N" ] && [ "$(printf '%s\n%s\n' "$O" "$N" | sort -V | tail -n1)" = "$N" ]; then
-            echo "New binary needs a newer glibc than the original. Aborting."
+          # Both must be Android bionic builds
+          "$RE" -l "$OLD" | grep -qi "/system/bin/linker64" || { echo "Base box64 is not a bionic build. Aborting."; exit 1; }
+          "$RE" -l "$NEW" | grep -qi "/system/bin/linker64" || { echo "New box64 is not a bionic build. Aborting."; exit 1; }
+
+          # The new binary must not need libraries the original does not need
+          needed() { "$RE" -d "$1" | grep NEEDED | sed 's/.*\[\(.*\)\].*/\1/' | sort -u; }
+          MISSING=$(comm -13 <(needed "$OLD") <(needed "$NEW"))
+          if [ -n "$MISSING" ]; then
+            echo "New binary needs libraries the original does not: $MISSING"
             exit 1
           fi
 
@@ -88,7 +98,8 @@ jobs:
           chmod +x "$OLD"
 
           if [ -f x/profile.json ]; then
-            jq '.versionName = ((.versionName // "box64") + "-${{ inputs.cpu_profile }}") | .description = "Custom Box64 build (${{ inputs.cpu_profile }})"' \
+            jq --arg d "Custom Box64 (${{ inputs.box64_ref }} @ $SHORT, tuned for Cortex-A77)" \
+              '.versionName = ((.versionName // "0") + "-a77") | .description = $d' \
               x/profile.json > p.json
             mv p.json x/profile.json
           fi
